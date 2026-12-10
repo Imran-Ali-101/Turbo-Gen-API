@@ -73,4 +73,16 @@ a) **Runtime:** Gemini, model name read from `GEMINI_MODEL` — **"Gemini 3.5 Fl
 
 b) **Development:** opencode with the model **"SubQ Savant 1.4 Free"**; Claude (Anthropic) was used to review the plan and the specification.
 
+c) **Worker agents used during implementation** (subagents orchestrated by the lead):
+
+| Model | Provider | Used for |
+|---|---|---|
+| muse-ember-1.1-free | opencode | ordering engine, rule compiler, compiler budget fix, fuzz suite |
+| iceman-free | opencode | ledger/pipeline, features/evaluator, HTTP integration, API tests |
+| nemotron-3.5-lightning-free | opencode | skeleton, docs, Night 0 harness |
+| nvidia/nemotron-3.5-lightning:free | OpenRouter | initial Night 0 harness |
+| nvidia/nemotron-3-ultra-550b-a55b:free | OpenRouter | attempted features/compiler work (hit the provider's daily free limit; re-dispatched) |
+| deepseek-v4.1-flash-free | opencode | attempted features work (hit the free-usage limit; re-dispatched) |
+| big-pickle | opencode | attempted compiler work (hit the free-usage limit; re-dispatched) |
+
 No other model names.
