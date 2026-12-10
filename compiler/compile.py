@@ -1,8 +1,11 @@
 """
 Orchestration: normalize, cache, compile uncached rules in parallel with
 Gemini (+ one repair round, + one transport retry on 429/5xx returns),
-then the deterministic template fallback.  The total budget is enforced
-against a deadline taken at call start; latency is measured with
+then the deterministic template fallback.  Each Gemini call is capped at
+``_GEMINI_CALL_TIMEOUT_CAP_S`` seconds so a slow/timed-out Gemini call can
+never starve the (fast, pure-CPU) template fallback of the remaining
+budget.  The total budget is enforced against a deadline taken at call
+start; latency is measured with
 time.perf_counter and exposed via get_last_latency_ms().  All Gemini calls
 are async; compile_ruleset never raises and never blocks the event loop
 (template parsing is fast pure-string work).
@@ -25,6 +28,15 @@ _ORIGINAL_GENERATE_JSON = generate_json
 
 # Latency of the most recent compile_ruleset call, in milliseconds.
 _last_latency_ms: float = 0.0
+
+# Each individual Gemini call gets at most this many seconds, however large
+# the overall budget is, so at least ~1-2s of a 5.5s budget remains for the
+# template fallback and response assembly after a Gemini timeout.
+_GEMINI_CALL_TIMEOUT_CAP_S = 4.0
+
+# Templates are attempted after a Gemini failure whenever more than this
+# much of the budget remains.
+_MIN_REMAINING_FOR_TEMPLATES_S = 0.05
 
 
 def get_last_latency_ms() -> float:
@@ -185,29 +197,35 @@ async def _compile_single_rule(
             if not errors:
                 put(text, compiled)
                 return {"ok": True, "rule": compiled}
-            _check_budget(deadline)
-            repair_prompt = (
-                build_prompt(text, rule_meta)
-                + "\n\nPREVIOUS ATTEMPT HAD ERRORS:\n"
-                + "\n".join(f"- {e}" for e in errors)
-                + "\n\nFIX THE ERRORS AND OUTPUT CORRECTED JSON ONLY."
-            )
-            repaired = await _call_gemini(repair_prompt, rule_meta, deadline)
-            if repaired is not None:
-                errors2 = validate_compiled_rule(repaired, text, rule_meta)
-                if not errors2:
-                    put(text, repaired)
-                    return {"ok": True, "rule": repaired}
+            if _remaining_s(deadline) > _MIN_REMAINING_FOR_TEMPLATES_S:
+                repair_prompt = (
+                    build_prompt(text, rule_meta)
+                    + "\n\nPREVIOUS ATTEMPT HAD ERRORS:\n"
+                    + "\n".join(f"- {e}" for e in errors)
+                    + "\n\nFIX THE ERRORS AND OUTPUT CORRECTED JSON ONLY."
+                )
+                repaired = await _call_gemini(repair_prompt, rule_meta, deadline)
+                if repaired is not None:
+                    errors2 = validate_compiled_rule(repaired, text, rule_meta)
+                    if not errors2:
+                        put(text, repaired)
+                        return {"ok": True, "rule": repaired}
 
-        _check_budget(deadline)
-        templated = compile_with_templates(text, rule_meta)
-        if templated is not None:
-            templated = _normalize_compiled(templated, rule_meta)
-            if templated is not None and not validate_compiled_rule(templated, text, rule_meta):
-                put(text, templated)
-                return {"ok": True, "rule": templated}
+        # Template fallback: fast pure-CPU work that must always get its
+        # chance after a Gemini failure/timeout while any meaningful time
+        # remains.  Never raise budget-exhausted *before* attempting it --
+        # doing so turned a slow Gemini call into a spurious 422 even for
+        # rule texts the templates compile successfully.
+        if _remaining_s(deadline) > _MIN_REMAINING_FOR_TEMPLATES_S:
+            templated = compile_with_templates(text, rule_meta)
+            if templated is not None:
+                templated = _normalize_compiled(templated, rule_meta)
+                if templated is not None and not validate_compiled_rule(templated, text, rule_meta):
+                    put(text, templated)
+                    return {"ok": True, "rule": templated}
 
-        _check_budget(deadline)
+        if _remaining_s(deadline) <= _MIN_REMAINING_FOR_TEMPLATES_S:
+            raise _BudgetExhausted("budget exhausted")
         return {"ok": False, "reason": f"failed to compile rule {rule_meta.get('id')}"}
     except _BudgetExhausted:
         return {"ok": False, "reason": "budget exhausted"}
@@ -230,10 +248,12 @@ async def _call_gemini(prompt: str, rule_meta: dict, deadline: float) -> Optiona
     """
     fn = _resolve_generate_json()
     for attempt in range(2):
-        _check_budget(deadline)
-        timeout_s = _remaining_s(deadline)
-        if timeout_s <= 0:
-            raise _BudgetExhausted("budget exhausted")
+        remaining = _remaining_s(deadline)
+        if remaining <= 0:
+            return None
+        # Cap each Gemini call so it cannot consume the whole budget:
+        # at least ~1-2s of a default 5.5s budget stays for templates.
+        timeout_s = min(remaining, _GEMINI_CALL_TIMEOUT_CAP_S)
         try:
             async with asyncio.timeout(timeout_s):
                 result, error = await fn(prompt, GEMINI_RESPONSE_SCHEMA, timeout_s)

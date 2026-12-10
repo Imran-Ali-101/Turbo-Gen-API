@@ -416,6 +416,61 @@ class TestCompile:
         assert rule["stop"] is True
 
     @pytest.mark.asyncio
+    async def test_gemini_sleep_past_timeout_falls_back_to_templates(self, monkeypatch):
+        """Regression: a Gemini call sleeping past its (capped) timeout must
+        not starve the template fallback into a 422 (Night 0 replay bug).
+
+        The cap constant is shrunk so the test is fast; the default cap
+        value itself is verified in the next test via the timeout argument
+        actually passed to the stub.
+        """
+        monkeypatch.setattr("compiler.compile._GEMINI_CALL_TIMEOUT_CAP_S", 0.2)
+        seen_timeouts = []
+
+        async def sleepy(prompt, schema, timeout_s, state):
+            seen_timeouts.append(timeout_s)
+            await asyncio.sleep(5)  # ignores timeout_s; cancelled at the cap
+            return _expected_for_prompt(prompt), None
+
+        _install_stub(monkeypatch, sleepy)
+        ruleset = _ruleset(
+            [{"id": "R-ATO-02", "priority": 10, "enabled": True, "text": R_ATO_02_TEXT_V1}],
+            version="R-1",
+        )
+
+        start = time.perf_counter()
+        result = await compile_ruleset(ruleset, budget_ms=1500)
+        elapsed = time.perf_counter() - start
+
+        assert result["ok"] is True
+        assert result["ruleset"]["rules"][0] == EXPECTED_R_ATO_02
+        assert seen_timeouts and all(t <= 4.0 for t in seen_timeouts)
+        assert elapsed < 1.5
+
+    @pytest.mark.asyncio
+    async def test_gemini_timeout_return_falls_back_to_templates(self, monkeypatch):
+        """generate_json returning (None, "timeout") -> templates still run,
+        and the timeout handed to Gemini is capped at 4.0s of a 5.5s budget."""
+        seen_timeouts = []
+
+        async def timing_out(prompt, schema, timeout_s, state):
+            seen_timeouts.append(timeout_s)
+            return None, "timeout"
+
+        _install_stub(monkeypatch, timing_out)
+        ruleset = _ruleset(
+            [{"id": "R-ATO-02", "priority": 10, "enabled": True, "text": R_ATO_02_TEXT_V1}],
+            version="R-1",
+        )
+
+        result = await compile_ruleset(ruleset, budget_ms=5500)
+
+        assert result["ok"] is True
+        assert result["ruleset"]["rules"][0] == EXPECTED_R_ATO_02
+        assert seen_timeouts
+        assert seen_timeouts[0] == pytest.approx(4.0)  # min(remaining ~5.5, cap 4.0)
+
+    @pytest.mark.asyncio
     async def test_latency_exposed(self, monkeypatch):
         async def success(prompt, schema, timeout_s, state):
             return _expected_for_prompt(prompt), None
