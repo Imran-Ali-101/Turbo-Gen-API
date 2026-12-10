@@ -429,3 +429,146 @@ async def test_compiled_rules_enriched_with_priority_for_evaluation_order(client
     # Priority 5 (R-B) must be evaluated before priority 10 (R-A).
     assert body["matched_rules"] == ["R-B", "R-A"]
     assert body["reason_codes"] == ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"]
+
+
+@pytest.mark.asyncio
+async def test_new_rule_reads_feature_and_sees_pre_update_history(client, monkeypatch):
+    async def fake_compile(ruleset, budget_ms=5500):
+        version = (ruleset or {}).get("version")
+        if version == "R-2":
+            return {
+                "ok": True,
+                "ruleset": {
+                    "version": "R-2",
+                    "default": {"decision": "APPROVE", "reason": "NONE"},
+                    "rules": [
+                        {
+                            "id": "R-ATO-45",
+                            "when": {"fact": "f.failed_logins_45m", "op": "gte", "value": 2},
+                            "then": {"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER"},
+                            "stop": False,
+                        }
+                    ],
+                },
+            }
+        # R-1 / default: no rules
+        return {
+            "ok": True,
+            "ruleset": {
+                "version": (ruleset or {}).get("version", "R-1"),
+                "default": {"decision": "APPROVE", "reason": "NONE"},
+                "rules": [],
+            },
+        }
+
+    monkeypatch.setattr(main, "_compile_ruleset", fake_compile)
+
+    # SESSION_START (seq 1) with no rules.
+    r1 = await _post(client, _session_start(seq=1, rules={
+        "version": "R-1",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [],
+    }))
+    assert r1.status_code == 200
+    assert r1.json()["decision"] == "ACK"
+
+    # Two failed LOGIN events (seq 2,3) for same customer.
+    login2 = _login(session_id="S-1", seq=2, ts="2026-12-10T18:01:00+06:00")
+    login2["success"] = False
+    login3 = _login(session_id="S-1", seq=3, ts="2026-12-10T18:02:00+06:00")
+    login3["success"] = False
+    r2 = await _post(client, login2)
+    r3 = await _post(client, login3)
+    assert r2.status_code == 200 and r2.json()["decision"] == "ACK"
+    assert r3.status_code == 200 and r3.json()["decision"] == "ACK"
+
+    # RULES_UPDATE (seq 4) introduces rule reading f.failed_logins_45m.
+    r4 = await _post(client, _rules_update(session_id="S-1", seq=4, ts="2026-12-10T18:05:00+06:00", rules={
+        "version": "R-2",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {"id": "R-ATO-45", "priority": 1, "enabled": True, "text": "placeholder"},
+        ],
+    }))
+    assert r4.status_code == 200
+    assert r4.json()["decision"] == "ACK"
+
+    # TRANSFER (seq 5) same customer within 45 minutes.
+    tx = _transfer(session_id="S-1", seq=5, ts="2026-12-10T18:10:00+06:00", amount=5000)
+    # same customer C-1 as logins (default helper uses C-1)
+    r5 = await _post(client, tx)
+    assert r5.status_code == 200
+    body = r5.json()
+    assert body["decision"] == "HOLD"
+    assert "R-ATO-45" in body["matched_rules"]
+    assert body["facts"]["f.failed_logins_45m"] == 2
+
+
+@pytest.mark.asyncio
+async def test_duplicate_pre_update_seq_replays_old_answer_after_rules_change(client, monkeypatch):
+    async def fake_compile(ruleset, budget_ms=5500):
+        version = (ruleset or {}).get("version")
+        if version == "R-HOLD":
+            return {
+                "ok": True,
+                "ruleset": {
+                    "version": "R-HOLD",
+                    "default": {"decision": "APPROVE", "reason": "NONE"},
+                    "rules": [
+                        {
+                            "id": "R-HOLD",
+                            "when": {"fact": "event.amount", "op": "gte", "value": 1},
+                            "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY"},
+                            "stop": True,
+                        }
+                    ],
+                },
+            }
+        if version == "R-DECLINE":
+            return {
+                "ok": True,
+                "ruleset": {
+                    "version": "R-DECLINE",
+                    "default": {"decision": "APPROVE", "reason": "NONE"},
+                    "rules": [
+                        {
+                            "id": "R-DECLINE",
+                            "when": {"fact": "event.amount", "op": "gte", "value": 1},
+                            "then": {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER"},
+                            "stop": True,
+                        }
+                    ],
+                },
+            }
+        return {"ok": True, "ruleset": {"version": "R-1", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": []}}
+
+    monkeypatch.setattr(main, "_compile_ruleset", fake_compile)
+
+    # SESSION_START with HOLD rule.
+    start = _session_start(seq=1, rules={
+        "version": "R-HOLD",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [{"id": "R-HOLD", "priority": 1, "enabled": True, "text": "placeholder"}],
+    })
+    assert (await _post(client, start)).status_code == 200
+
+    # TRANSFER seq 2.
+    tx2 = _transfer(session_id="S-1", seq=2, ts="2026-12-10T18:02:00+06:00", amount=5000)
+    r2 = await _post(client, tx2)
+    assert r2.status_code == 200
+    captured = r2.json()
+    assert captured["decision"] == "HOLD"
+
+    # RULES_UPDATE seq 3 changes to DECLINE.
+    ru = _rules_update(session_id="S-1", seq=3, ts="2026-12-10T18:03:00+06:00", rules={
+        "version": "R-DECLINE",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [{"id": "R-DECLINE", "priority": 1, "enabled": True, "text": "placeholder"}],
+    })
+    r3 = await _post(client, ru)
+    assert r3.status_code == 200
+
+    # Resend exact seq-2 payload -> must replay exact captured body.
+    r2b = await _post(client, tx2)
+    assert r2b.status_code == 200
+    assert r2b.json() == captured
