@@ -15,6 +15,7 @@ import argparse
 import json
 import sys
 import time
+import threading
 from pathlib import Path
 from typing import Any, List, Tuple
 
@@ -280,7 +281,7 @@ def replay_full(night_path: Path, base_url: str) -> None:
     # The order list includes seq 1 at index 0; we'll skip it
     print(f"Replaying {remaining} deliveries in wave order: {order[1:]}...\n")
 
-    total = remaining  # number of deliveries yet to replay
+    total = len(order)  # includes SESSION_START (seq 1), so 7 total
     passed_count = 1 if passed1 else 0
     max_latency = latency1_ms
 
@@ -293,10 +294,15 @@ def replay_full(night_path: Path, base_url: str) -> None:
 
     # Stagger counter: track the last ooo seq sent
     last_ooo_seq: int | None = None
+    # Track which ooO block seqs have been processed by concurrent sending
+    processed_ooo_seqs: set[int] = set()
 
     for i, seq in enumerate(order):
         # Skip SESSION_START (seq 1) which was already sent
         if seq == 1:
+            continue
+        # Skip seqs already processed by concurrent ooo block sending
+        if seq in processed_ooo_seqs:
             continue
 
         expected_del = expected_by_seq.get(seq)
@@ -318,14 +324,82 @@ def replay_full(night_path: Path, base_url: str) -> None:
 
         delivery = next(d for d in deliveries if d["event"]["seq"] == seq)
 
-        # If this is an ooo delivery and there was a previous ooo delivery,
-        # ensure at most 100ms stagger between them
+        # If this is an "ooo" delivery and its block hasn't been handled
+        # concurrently yet, send all deliveries in the block concurrently
+        # with at most 100 ms stagger between start times.
+        if seq in ooo_seqs:
+            delivery_block = delivery.get("block")
+            if delivery_block is not None and not (frozenset(
+                d["event"]["seq"] for d in deliveries
+                if d.get("block") == delivery_block and d.get("wave") == "ooo"
+            ) & processed_ooo_seqs):
+                # Determine each delivery's stagger position from wave order
+                wave_order = [w.get("order", []) for w in waves if w.get("kind") == "ooo"]
+                wave_order = wave_order[0] if wave_order else []
+                seq_to_pos = {seq: i for i, seq in enumerate(wave_order)}
+
+                block_deliveries = [
+                    d for d in deliveries
+                    if d.get("block") == delivery_block and d.get("wave") == "ooo"
+                ]
+
+                results: dict[int, dict[str, Any]] = {}
+
+                def send_and_compare(d, pos):
+                    time.sleep(pos * 0.05)  # 50 ms stagger per position
+                    try:
+                        resp = send_decide(base_url, d["event"])
+                        expected = expected_by_seq[d["event"]["seq"]]
+                        passed, _ = compare_delivery(resp, expected)
+                        latency_ms = resp.elapsed.total_seconds() * 1000
+                        results[d["event"]["seq"]] = {
+                            "passed": passed,
+                            "latency_ms": latency_ms,
+                            "status_code": resp.status_code,
+                        }
+                    except Exception:
+                        results[d["event"]["seq"]] = {
+                            "passed": False,
+                            "latency_ms": 8000.0,
+                            "status_code": 0,
+                        }
+
+                threads = []
+                for idx, d in enumerate(block_deliveries):
+                    pos = seq_to_pos.get(d["event"]["seq"], idx)
+                    t = threading.Thread(target=send_and_compare, args=(d, pos))
+                    threads.append(t)
+
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+
+                # Process results in canonical seq order, updating counts/latency
+                for seq_val in sorted(results.keys()):
+                    res = results[seq_val]
+                    passed = res["passed"]
+                    latency_ms = res["latency_ms"]
+                    status_code = res["status_code"]
+                    status_str = "PASS" if passed else "FAIL"
+                    # Update main loop counters
+                    if passed:
+                        passed_count += 1
+                    max_latency = max(max_latency, latency_ms)
+                    print(f"seq={seq_val} status={status_code} {status_str} latency={latency_ms:.2f}ms")
+
+                # Mark all seqs in this block as processed so the loop skips them
+                processed_ooo_seqs.update(
+                    d["event"]["seq"] for d in block_deliveries
+                )
+                last_ooo_seq = seq if seq in ooo_seqs else last_ooo_seq
+                continue
+            # If block already handled concurrently, fall through; the
+            # top-of-loop processed_ooo_seqs check will skip remaining seqs.
+
+        # Original stagger check (now effectively a no-op since we handle
+        # concurrency via processed_ooo_seqs tracking above).
         if seq in ooo_seqs and last_ooo_seq is not None:
-            # We need to respect the 100ms max stagger.
-            # Since we're sending sequentially, the natural gap is 0.
-            # The spec says "at most 100 ms stagger", so we're fine without
-            # artificial sleeping. But we track the last ooo seq for potential
-            # future logic if needed.
             pass
 
         start = time.monotonic()
