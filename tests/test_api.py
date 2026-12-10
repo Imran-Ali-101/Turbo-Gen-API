@@ -383,3 +383,49 @@ async def test_out_of_order_pair_both_200_in_seq_order(client, monkeypatch):
     assert r4.status_code == 200
     assert r3.json()["decision"] == "ACK"
     assert r4.json()["decision"] == "ACK"
+
+
+@pytest.mark.asyncio
+async def test_compiled_rules_enriched_with_priority_for_evaluation_order(client, monkeypatch):
+    async def fake_compile(ruleset, budget_ms=5500):
+        # Compiler output omits priority (RL §1.1 compiled shape: id/when/then/stop).
+        return {
+            "ok": True,
+            "ruleset": {
+                "version": ruleset.get("version", "R-1"),
+                "default": {"decision": "APPROVE", "reason": "NONE"},
+                "rules": [
+                    {
+                        "id": "R-A",
+                        "when": {"fact": "event.amount", "op": "gte", "value": 1},
+                        "then": {"decision": "HOLD", "reason": "ACCOUNT_TAKEOVER"},
+                        "stop": False,
+                    },
+                    {
+                        "id": "R-B",
+                        "when": {"fact": "event.amount", "op": "gte", "value": 1},
+                        "then": {"decision": "HOLD", "reason": "MULE_ACTIVITY"},
+                        "stop": False,
+                    },
+                ],
+            },
+        }
+
+    monkeypatch.setattr(main, "_compile_ruleset", fake_compile)
+
+    raw_rules = {
+        "version": "R-1",
+        "default": {"decision": "APPROVE", "reason": "NONE"},
+        "rules": [
+            {"id": "R-B", "priority": 5, "enabled": True, "text": "placeholder"},
+            {"id": "R-A", "priority": 10, "enabled": True, "text": "placeholder"},
+        ],
+    }
+    assert (await _post(client, _session_start(rules=raw_rules))).status_code == 200
+
+    r = await _post(client, _transfer(seq=2, amount=5000))
+    assert r.status_code == 200
+    body = r.json()
+    # Priority 5 (R-B) must be evaluated before priority 10 (R-A).
+    assert body["matched_rules"] == ["R-B", "R-A"]
+    assert body["reason_codes"] == ["MULE_ACTIVITY", "ACCOUNT_TAKEOVER"]

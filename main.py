@@ -42,6 +42,31 @@ async def _compile_ruleset(ruleset: dict, budget_ms: int = 5500) -> dict[str, An
     return await compile_ruleset(ruleset, budget_ms=budget_ms)
 
 
+def _enrich_compiled_priorities(compiled_ruleset: dict[str, Any], raw_ruleset: dict[str, Any]) -> None:
+    """Attach raw-rule priorities to compiled rules (compiler output omits priority).
+
+    Compiled rules carry {id, when, then, stop} (RL §1.1) but evaluator.sort_rules
+    expects priority. Match by rule id against the raw ruleset.
+    """
+    raw_rules = raw_ruleset.get("rules")
+    if not isinstance(raw_rules, list):
+        raw_rules = []
+    prio: dict[str, Any] = {}
+    for r in raw_rules:
+        if isinstance(r, dict):
+            rid = r.get("id")
+            if isinstance(rid, str) and rid not in prio:
+                prio[rid] = r.get("priority", 0)
+
+    rules = compiled_ruleset.get("rules")
+    if not isinstance(rules, list):
+        return
+    for cr in rules:
+        if isinstance(cr, dict):
+            rid = cr.get("id")
+            cr["priority"] = prio.get(rid, 0) if isinstance(rid, str) else 0
+
+
 def _error(status: int, code: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"error": code})
 
@@ -103,6 +128,7 @@ async def decide(request: Request) -> JSONResponse:
                 if isinstance(result, dict) and result.get("ok") is True:
                     compiled = result.get("ruleset")
                     if isinstance(compiled, dict):
+                        _enrich_compiled_priorities(compiled, raw_ruleset if isinstance(raw_ruleset, dict) else {})
                         default = compiled.get("default")
                         pipeline.apply_ruleset(
                             sess,
