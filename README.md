@@ -4,7 +4,7 @@ Real-time bank fraud rule engine for the Night Watch hackathon (Mission 01).
 ## Endpoints
 
 - `GET /health` → **200** `{"status":"ok"}` — implemented.
-- `POST /decide` — **planned**: accepts one bank event JSON, returns one decision JSON.
+- `POST /decide` — accepts one event JSON, returns one response JSON (200 with decision body or 400/409/422 error body `{"error": CODE}`).
 
 ## Stack
 
@@ -13,7 +13,17 @@ Real-time bank fraud rule engine for the Night Watch hackathon (Mission 01).
 - uvicorn
 - 1 worker
 
-## Local run
+### Modules
+
+- `main.py` — HTTP
+- `validation.py` — PS §7/§8.4
+- `sessions.py` + `ordering.py` — per-session state, seq buffer, 1500 ms gap timeout, duplicate replay, STALE_SEQ/PAYLOAD_MISMATCH
+- `pipeline.py` + `ledger.py` — the 7-step money pipeline, holds, capacity per Dhaka hour, verdicts, freeze
+- `features.py` + `facts.py` — keyword-table features and built-in facts
+- `evaluator.py` — strict JSON types, priority order, stop, combine
+- `compiler/` — English → JSON via Gemini + deterministic validation + cache + template fallback + 422
+
+## Local run and test
 
 ```bash
 python3 -m venv .venv
@@ -22,29 +32,28 @@ pip install -r requirements.txt
 uvicorn main:app --reload
 ```
 
-## Test
-
 ```bash
-curl -s http://127.0.0.1:8000/health
+pytest tests/ -q
 ```
 
-## Deployment notes
+### Night 0 replay
+
+```bash
+python3 tests/replay_night0.py --base-url http://127.0.0.1:8000 --night night_0.json
+```
+
+## Deployment
 
 - Render web service, **ONE** instance.
 - Region: Singapore.
-- Health check path: `/health`.
+- Build: `pip install -r requirements.txt`
+- Start: `uvicorn main:app --host 0.0.0.0 --port $PORT --workers 1`
+- Health check path: `/health`
 - External uptime bot pings `/health` every 5 minutes.
 - **Auto-Deploy must be OFF** before submission.
+- No redeploys or commits after the deadline.
 
-## Architecture summary (short bullets; /decide parts marked as planned)
-
-- **Ordering engine** — per-session seq buffer; 1500 ms gap timeout; duplicate replay; STALE_SEQ handling.
-- **Ledger** — balances, holds, capacity per Dhaka hour, verdicts, freeze.
-- **Features / facts** — windowed history features from the keyword table.
-- **Rule compiler** — English → JSON via Gemini + deterministic validation + cache.
-- **Evaluator** — strict JSON types, priority order, stop flag.
-
-## Environment variables (NAMES ONLY)
+## Environment variables (NAMES only)
 
 - `GEMINI_API_KEY`
 - `GEMINI_MODEL`
@@ -53,12 +62,15 @@ Never commit or expose their values.
 
 ## Assumptions and open questions
 
-- 8 s per-request budget.
-- In-memory per-session state with no session eviction during the 48-hour window.
-- `combine()` default mode **D**: severity DECLINE > HOLD > APPROVE, all matched reasons in evaluation order, de-duplicated — is an **unproven interpretation** the organizers have been asked about.
+- `combine()` mode **D**: severity DECLINE > HOLD > APPROVE, all matched reasons in evaluation order, de-duplicated — is an **unproven interpretation** the organizers have been asked about.
+- Per-request **8 s** budget.
+- In-memory sessions with **no eviction** during the 48-hour window.
+- Compiled rules get **priorities** attached from the raw ruleset before evaluation.
 
 ## AI tools and models used
 
-a) **Runtime:** Gemini, model name read from `GEMINI_MODEL` (write **"TODO: fill in"** if the real value is unknown), used only to compile rule text into JSON.
+a) **Runtime:** Gemini, model name read from `GEMINI_MODEL` — **"Gemini 3.5 Flash Lite"**, used only to compile rule text into JSON.
 
 b) **Development:** opencode with the model **"SubQ Savant 1.4 Free"**; Claude (Anthropic) was used to review the plan and the specification.
+
+No other model names.
