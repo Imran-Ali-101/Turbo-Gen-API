@@ -26,6 +26,8 @@ Real-time bank fraud rule engine for the Night Watch hackathon (Mission 01).
 ## Local run and test
 
 ```bash
+git clone https://github.com/Imran-Ali-101/Turbo-Gen-API.git
+cd Turbo-Gen-API
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
@@ -33,7 +35,10 @@ uvicorn main:app --reload
 ```
 
 ```bash
-pytest tests/ -q
+python3 -m pytest tests/ -q                      # everything (~680 tests, ~9 s)
+python3 -m pytest tests/test_api.py -q           # one module
+python3 -m pytest tests/ -q -x                   # stop at the first failure
+python3 -m pytest tests/ -q --tb=short -k fuzz   # only matching tests
 ```
 
 ### Night 0 replay
